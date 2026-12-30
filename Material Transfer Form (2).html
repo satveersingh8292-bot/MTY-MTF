@@ -1,0 +1,1191 @@
+<!-- ... existing code ... -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import {
+      getFirestore,
+      collection,
+      doc,
+      setDoc,
+      deleteDoc,
+      onSnapshot
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyBcAxqCDlNWl4Upb08If9xaJcQTqXSvxAU",
+      authDomain: "lts-mtf-tracker.firebaseapp.com",
+      projectId: "lts-mtf-tracker",
+      storageBucket: "lts-mtf-tracker.firebasestorage.app",
+      messagingSenderId: "511609852209",
+      appId: "1:511609852209:web:0752b436e710864f726010"
+    };
+
+    const firebaseApp = initializeApp(firebaseConfig);
+    const db = getFirestore(firebaseApp);
+
+    (function () {
+      'use strict';
+
+      const STORAGE_KEY = 'mtf_records_v1';
+      const PASSWORD_KEY = 'mtf_access_password_hash_v1';
+      const DEFAULT_ROW_COUNT = 8;
+      const COLLECTION_NAME = 'mtf_records';
+
+      // DOM Elements
+      const el = {
+        transferNo: document.getElementById('transferNo'),
+        transferDate: document.getElementById('transferDate'),
+        fromLocation: document.getElementById('fromLocation'),
+        toLocation: document.getElementById('toLocation'),
+        gatePassNo: document.getElementById('gatePassNo'),
+        vehicleNo: document.getElementById('vehicleNo'),
+        driverName: document.getElementById('driverName'),
+        orderJobNo: document.getElementById('orderJobNo'),
+        reasonForTransfer: document.getElementById('reasonForTransfer'),
+        materialsBody: document.getElementById('materialsBody'),
+        addLineBtn: document.getElementById('addLineBtn'),
+        issuedName: document.getElementById('issuedName'),
+        issuedSig: document.getElementById('issuedSig'),
+        issuedDate: document.getElementById('issuedDate'),
+        approvedName: document.getElementById('approvedName'),
+        approvedSig: document.getElementById('approvedSig'),
+        approvedDate: document.getElementById('approvedDate'),
+        receivedName: document.getElementById('receivedName'),
+        receivedSig: document.getElementById('receivedSig'),
+        receivedDate: document.getElementById('receivedDate'),
+        statusBadge: document.getElementById('statusBadge'),
+        statusDot: document.getElementById('statusDot'),
+        statusText: document.getElementById('statusText'),
+        savedMtfsBtn: document.getElementById('savedMtfsBtn'),
+        savedCountBadge: document.getElementById('savedCountBadge'),
+        savedMtfsDropdown: document.getElementById('savedMtfsDropdown'),
+        savedMtfsList: document.getElementById('savedMtfsList'),
+        savedTransferNosList: document.getElementById('savedTransferNosList'),
+        clearFormBtn: document.getElementById('clearFormBtn'),
+        printBtn: document.getElementById('printBtn'),
+        exportCsvBtn: document.getElementById('exportCsvBtn'),
+        backupJsonBtn: document.getElementById('backupJsonBtn'),
+        restoreJsonBtn: document.getElementById('restoreJsonBtn'),
+        restoreJsonInput: document.getElementById('restoreJsonInput'),
+        passwordSettingsBtn: document.getElementById('passwordSettingsBtn'),
+        lockScreen: document.getElementById('lockScreen'),
+        unlockForm: document.getElementById('unlockForm'),
+        unlockPasswordInput: document.getElementById('unlockPasswordInput'),
+        unlockError: document.getElementById('unlockError'),
+        passwordModal: document.getElementById('passwordModal'),
+        closePwdModalBtn: document.getElementById('closePwdModalBtn'),
+        newPwdInput: document.getElementById('newPwdInput'),
+        confirmPwdInput: document.getElementById('confirmPwdInput'),
+        pwdModalError: document.getElementById('pwdModalError'),
+        lockNowBtn: document.getElementById('lockNowBtn'),
+        disablePwdBtn: document.getElementById('disablePwdBtn'),
+        savePwdBtn: document.getElementById('savePwdBtn'),
+        globalSearchInput: document.getElementById('globalSearchInput'),
+        searchCountBadge: document.getElementById('searchCountBadge'),
+        clearSearchBtn: document.getElementById('clearSearchBtn'),
+        globalSearchResults: document.getElementById('globalSearchResults'),
+        searchSummaryText: document.getElementById('searchSummaryText'),
+        searchResultsList: document.getElementById('searchResultsList'),
+        confirmModal: document.getElementById('confirmModal'),
+        modalTitle: document.getElementById('modalTitle'),
+        modalMessage: document.getElementById('modalMessage'),
+        modalCancelBtn: document.getElementById('modalCancelBtn'),
+        modalConfirmBtn: document.getElementById('modalConfirmBtn')
+      };
+
+      // State
+      let currentTransferKey = '';
+      let switchDebounceTimer = null;
+      let cloudSaveTimer = null;
+      let modalResolve = null;
+      let cloudRecords = {};
+      let isCloudConnected = false;
+
+      // Utility: Today's date in YYYY-MM-DD
+      function getTodayISO() {
+        const now = new Date();
+        const y = now.getFullYear();
+        const m = String(now.getMonth() + 1).padStart(2, '0');
+        const d = String(now.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+
+      // Utility: Normalize Transfer No.
+      function normalizeKey(value) {
+        return (value || '').trim().toUpperCase();
+      }
+
+      // Storage Helpers (Cloud cache synced with localStorage fallback)
+      function loadAllRecords() {
+        if (isCloudConnected) {
+          return cloudRecords;
+        }
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return {};
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (err) {
+          console.error('Error reading localStorage:', err);
+          return {};
+        }
+      }
+
+      function saveAllRecords(records) {
+        cloudRecords = records;
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+        } catch (err) {
+          console.error('Error saving to localStorage:', err);
+        }
+      }
+
+      // Real-time Firestore save helper (debounced)
+      function saveRecordToCloud(key, data) {
+        clearTimeout(cloudSaveTimer);
+        setStatus(`Syncing ${key}...`, 'neutral');
+        cloudSaveTimer = setTimeout(async () => {
+          try {
+            const safeDocId = encodeURIComponent(key);
+            await setDoc(doc(db, COLLECTION_NAME, safeDocId), data);
+            setStatus(`Live Saved ${key} ✓`, 'saved');
+          } catch (err) {
+            console.error('Cloud save error:', err);
+            setStatus('Saved locally (Cloud error)', 'error');
+          }
+        }, 450);
+      }
+
+      async function deleteRecordFromCloud(key) {
+        try {
+          const safeDocId = encodeURIComponent(key);
+          await deleteDoc(doc(db, COLLECTION_NAME, safeDocId));
+        } catch (err) {
+          console.error('Cloud delete error:', err);
+        }
+      }
+
+      // Subscribe to real-time Firestore updates for multi-user sync
+      function startRealtimeSync() {
+        const colRef = collection(db, COLLECTION_NAME);
+        onSnapshot(
+          colRef,
+          (snapshot) => {
+            isCloudConnected = true;
+            const latest = {};
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data();
+              const k = normalizeKey(data?.transferNo || decodeURIComponent(docSnap.id));
+              if (k) latest[k] = { ...data, transferNo: k };
+            });
+            saveAllRecords(latest);
+            refreshSavedLists();
+            if ((el.globalSearchInput.value || '').trim()) {
+              runGlobalSearch();
+            }
+            if (currentTransferKey && !document.activeElement?.closest('.a4-sheet')) {
+              if (Object.prototype.hasOwnProperty.call(latest, currentTransferKey)) {
+                populateForm(latest[currentTransferKey], currentTransferKey);
+              }
+            }
+            if (!currentTransferKey) {
+              setStatus('Live Multi-User Sync Active', 'loaded');
+            }
+          },
+          (err) => {
+            console.error('Firestore listener error:', err);
+            isCloudConnected = false;
+            setStatus('Offline — Using local storage', 'error');
+          }
+        );
+      }
+
+      // Status Badge Updater
+      function setStatus(text, type = 'neutral') {
+        el.statusText.textContent = text;
+        if (type === 'saved') {
+          el.statusBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11.5px] font-medium bg-[#1b3a32] text-white border border-[#1b3a32] transition-all';
+          el.statusDot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-300';
+        } else if (type === 'loaded') {
+          el.statusBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11.5px] font-medium bg-emerald-50 text-[#1b3a32] border border-emerald-300 transition-all';
+          el.statusDot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-600';
+        } else if (type === 'new') {
+          el.statusBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11.5px] font-medium bg-amber-50 text-amber-900 border border-amber-300 transition-all';
+          el.statusDot.className = 'w-1.5 h-1.5 rounded-full bg-amber-500';
+        } else if (type === 'error') {
+          el.statusBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11.5px] font-medium bg-red-50 text-red-800 border border-red-300 transition-all';
+          el.statusDot.className = 'w-1.5 h-1.5 rounded-full bg-red-600';
+        } else {
+          el.statusBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11.5px] font-medium bg-[#1b3a32]/10 text-[#1b3a32] border border-[#1b3a32]/15 transition-all';
+          el.statusDot.className = 'w-1.5 h-1.5 rounded-full bg-[#1b3a32]';
+        }
+      }
+
+      // Auto-resize textarea height so long descriptions (255+ chars) never clip
+      function autoResizeTextarea(textarea) {
+        if (!textarea) return;
+        textarea.style.height = 'auto';
+        textarea.style.height = Math.max(31, textarea.scrollHeight) + 'px';
+      }
+
+      function resizeAllTextareas() {
+        el.materialsBody.querySelectorAll('textarea').forEach(autoResizeTextarea);
+      }
+
+      // Custom Confirm Modal (no window.confirm / alert)
+      function showConfirmModal(title, message, confirmLabel = 'Confirm') {
+        return new Promise((resolve) => {
+          modalResolve = resolve;
+          el.modalTitle.textContent = title;
+          el.modalMessage.textContent = message;
+          el.modalConfirmBtn.textContent = confirmLabel;
+          el.confirmModal.classList.remove('hidden');
+        });
+      }
+
+      function closeConfirmModal(result) {
+        el.confirmModal.classList.add('hidden');
+        if (modalResolve) {
+          modalResolve(result);
+          modalResolve = null;
+        }
+      }
+
+      el.modalCancelBtn.addEventListener('click', () => closeConfirmModal(false));
+      el.modalConfirmBtn.addEventListener('click', () => closeConfirmModal(true));
+      el.confirmModal.addEventListener('click', (e) => {
+        if (e.target === el.confirmModal) closeConfirmModal(false);
+      });
+
+      // Create a single Materials Table Row
+      function createMaterialRow(data = {}) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><span class="row-num"></span></td>
+          <td><textarea rows="1" class="cell-textarea item-code">${escapeHtml(data.itemCode)}</textarea></td>
+          <td><textarea rows="1" class="cell-textarea item-desc">${escapeHtml(data.description)}</textarea></td>
+          <td><input type="text" class="cell-input text-right item-qty" inputmode="decimal" value="${escapeAttr(data.quantity)}" /></td>
+          <td><input type="text" class="cell-input item-unit" value="${escapeAttr(data.unit)}" /></td>
+          <td><textarea rows="1" class="cell-textarea item-end-use">${escapeHtml(data.endUse)}</textarea></td>
+          <td class="remarks-col"><textarea rows="1" class="cell-textarea item-remarks">${escapeHtml(data.remarks)}</textarea></td>
+          <td class="no-print"><button type="button" class="remove-btn" title="Remove row" aria-label="Remove row">&times;</button></td>
+        `;
+
+        // Attach listeners
+        const textareas = tr.querySelectorAll('textarea');
+        textareas.forEach((ta) => {
+          ta.addEventListener('input', () => {
+            autoResizeTextarea(ta);
+            handleFieldEdit();
+          });
+        });
+
+        tr.querySelectorAll('input').forEach((inp) => {
+          inp.addEventListener('input', handleFieldEdit);
+        });
+
+        tr.querySelector('.remove-btn').addEventListener('click', () => {
+          tr.remove();
+          renumberRows();
+          handleFieldEdit();
+        });
+
+        return tr;
+      }
+
+      function escapeAttr(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+      }
+
+      function escapeHtml(str) {
+        return String(str || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+      }
+
+      // Highlight matching keyword safely inside escaped HTML
+      function highlightMatch(text, query) {
+        const safe = escapeHtml(text || '');
+        if (!query) return safe;
+        const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(`(${escapedQuery})`, 'gi');
+        return safe.replace(regex, '<mark class="search-hl">$1</mark>');
+      }
+
+      // Status pill HTML helper
+      function getStatusBadgeHtml(status) {
+        const s = status || 'Pending Signed Copy';
+        if (s === 'Signed Copy Received') {
+          return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300">Signed Copy Received</span>';
+        }
+        if (s === 'Material Returned') {
+          return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-900 border border-rose-300">Material Returned</span>';
+        }
+        return '<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300">Pending Signed Copy</span>';
+      }
+
+      // Run instant global search across ALL MTF fields and material line items
+      function runGlobalSearch() {
+        const rawQuery = (el.globalSearchInput.value || '').trim();
+        const q = rawQuery.toLowerCase();
+
+        if (!q) {
+          el.globalSearchResults.classList.add('hidden');
+          el.searchCountBadge.classList.add('hidden');
+          el.clearSearchBtn.classList.add('hidden');
+          el.searchResultsList.innerHTML = '';
+          return;
+        }
+
+        el.clearSearchBtn.classList.remove('hidden');
+        el.globalSearchResults.classList.remove('hidden');
+
+        const records = loadAllRecords();
+        const keys = Object.keys(records).sort((a, b) => {
+          const ta = records[a]?.updatedAt || '';
+          const tb = records[b]?.updatedAt || '';
+          return tb.localeCompare(ta);
+        });
+
+        const matches = [];
+
+        keys.forEach((key) => {
+          const rec = records[key] || {};
+          const sig = rec.signatures || {};
+          const headerHaystack = [
+            rec.transferNo || key,
+            rec.date || '',
+            rec.gatePassNo || '',
+            rec.status || 'Pending Signed Copy',
+            rec.returnRemarks || '',
+            rec.from || '',
+            rec.to || '',
+            rec.vehicleNo || '',
+            rec.driver || '',
+            rec.orderJobNo || '',
+            rec.reason || '',
+            sig.issued?.name || '',
+            sig.approved?.name || '',
+            sig.received?.name || ''
+          ].join(' ').toLowerCase();
+
+          const headerMatched = headerHaystack.includes(q);
+          const allItems = Array.isArray(rec.materials)
+            ? rec.materials
+                .map((m, i) => ({ ...m, lineNo: i + 1 }))
+                .filter((m) =>
+                  (m.itemCode || m.description || m.quantity || m.unit || m.endUse || m.remarks || '')
+                    .toString()
+                    .trim() !== ''
+                )
+            : [];
+
+          const matchingItems = allItems.filter((m) => {
+            const itemHaystack = [
+              m.itemCode || '',
+              m.description || '',
+              m.quantity || '',
+              m.unit || '',
+              m.endUse || '',
+              m.remarks || ''
+            ].join(' ').toLowerCase();
+            return itemHaystack.includes(q);
+          });
+
+          if (headerMatched || matchingItems.length > 0) {
+            matches.push({
+              key,
+              rec,
+              itemsToShow: matchingItems.length > 0 ? matchingItems : allItems,
+              matchedItemCount: matchingItems.length
+            });
+          }
+        });
+
+        el.searchCountBadge.textContent = matches.length;
+        el.searchCountBadge.classList.remove('hidden');
+        el.searchSummaryText.textContent = `${matches.length} matching MTF record${matches.length === 1 ? '' : 's'} for "${rawQuery}"`;
+
+        if (matches.length === 0) {
+          el.searchResultsList.innerHTML = `
+            <div class="px-4 py-8 text-center text-xs text-[#697772]">
+              No matching records found for <strong>"${escapeHtml(rawQuery)}"</strong>.<br/>
+              Try searching by Item Code, Description, End Use, Remarks, Transfer No., Gate Pass No., or Issue To.
+            </div>
+          `;
+          return;
+        }
+
+        el.searchResultsList.innerHTML = '';
+
+        matches.forEach(({ key, rec, itemsToShow }) => {
+          const sig = rec.signatures || {};
+          const card = document.createElement('div');
+          card.className = 'p-3.5 hover:bg-[#f8faf9] transition space-y-2.5';
+
+          const itemsHtml = itemsToShow.length > 0
+            ? `
+              <div class="overflow-x-auto border border-[#c9d2ce] rounded">
+                <table class="w-full text-[11.5px] border-collapse">
+                  <thead class="bg-[#eef3f1] text-[#1b3a32]">
+                    <tr>
+                      <th class="px-2 py-1 text-left border-b border-r border-[#c9d2ce] w-8">#</th>
+                      <th class="px-2 py-1 text-left border-b border-r border-[#c9d2ce]">Item Code</th>
+                      <th class="px-2 py-1 text-left border-b border-r border-[#c9d2ce]">Description</th>
+                      <th class="px-2 py-1 text-right border-b border-r border-[#c9d2ce]">Qty</th>
+                      <th class="px-2 py-1 text-left border-b border-r border-[#c9d2ce]">Unit</th>
+                      <th class="px-2 py-1 text-left border-b border-r border-[#c9d2ce]">End Use</th>
+                      <th class="px-2 py-1 text-left border-b border-[#c9d2ce]">Remarks</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[#dde3e1] bg-white">
+                    ${itemsToShow.map((m) => `
+                      <tr>
+                        <td class="px-2 py-1 text-center text-[#586762] border-r border-[#e3e9e7]">${m.lineNo}</td>
+                        <td class="px-2 py-1 font-medium border-r border-[#e3e9e7] whitespace-pre-wrap">${highlightMatch(m.itemCode, rawQuery)}</td>
+                        <td class="px-2 py-1 border-r border-[#e3e9e7] whitespace-pre-wrap">${highlightMatch(m.description, rawQuery)}</td>
+                        <td class="px-2 py-1 text-right border-r border-[#e3e9e7]">${highlightMatch(m.quantity, rawQuery)}</td>
+                        <td class="px-2 py-1 border-r border-[#e3e9e7]">${highlightMatch(m.unit, rawQuery)}</td>
+                        <td class="px-2 py-1 border-r border-[#e3e9e7] whitespace-pre-wrap">${highlightMatch(m.endUse, rawQuery)}</td>
+                        <td class="px-2 py-1 whitespace-pre-wrap">${highlightMatch(m.remarks, rawQuery)}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            `
+            : `<p class="text-[11px] text-[#697772] italic">No material lines entered for this MTF.</p>`;
+
+          card.innerHTML = `
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-bold text-[#1b3a32]">${highlightMatch(rec.transferNo || key, rawQuery)}</span>
+                ${getStatusBadgeHtml(rec.status)}
+                <span class="text-[11px] text-[#52615c]">Date: <strong>${highlightMatch(rec.date || '—', rawQuery)}</strong></span>
+                ${rec.gatePassNo ? `<span class="text-[11px] text-[#52615c]">GP No.: <strong>${highlightMatch(rec.gatePassNo, rawQuery)}</strong></span>` : ''}
+              </div>
+              <button
+                type="button"
+                class="open-mtf-btn px-2.5 py-1 rounded bg-[#1b3a32] hover:bg-[#142c26] text-white text-[11px] font-semibold transition cursor-pointer shrink-0"
+              >
+                Open Full MTF
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1 text-[11.5px] text-[#2a3834]">
+              <div><span class="text-[#62726d] font-medium">From → To (Issue To):</span> ${highlightMatch(rec.from || '—', rawQuery)} → ${highlightMatch(rec.to || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Vehicle No.:</span> ${highlightMatch(rec.vehicleNo || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Driver:</span> ${highlightMatch(rec.driver || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Order/Job No.:</span> ${highlightMatch(rec.orderJobNo || '—', rawQuery)}</div>
+              <div class="sm:col-span-2"><span class="text-[#62726d] font-medium">Reason:</span> ${highlightMatch(rec.reason || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Issued By:</span> ${highlightMatch(sig.issued?.name || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Approved By:</span> ${highlightMatch(sig.approved?.name || '—', rawQuery)}</div>
+              <div><span class="text-[#62726d] font-medium">Received By:</span> ${highlightMatch(sig.received?.name || '—', rawQuery)}</div>
+              ${rec.returnRemarks ? `<div class="sm:col-span-3 text-rose-800"><span class="font-semibold">Return Remarks:</span> ${highlightMatch(rec.returnRemarks, rawQuery)}</div>` : ''}
+            </div>
+
+            ${itemsHtml}
+          `;
+
+          card.querySelector('.open-mtf-btn').addEventListener('click', () => {
+            switchToTransferNo(key);
+            el.globalSearchResults.classList.add('hidden');
+          });
+
+          el.searchResultsList.appendChild(card);
+        });
+      }
+
+      // Global Search event listeners
+      el.globalSearchInput.addEventListener('input', runGlobalSearch);
+      el.globalSearchInput.addEventListener('focus', () => {
+        if ((el.globalSearchInput.value || '').trim()) {
+          runGlobalSearch();
+        }
+      });
+
+      el.clearSearchBtn.addEventListener('click', () => {
+        el.globalSearchInput.value = '';
+        runGlobalSearch();
+        el.globalSearchInput.focus();
+      });
+
+      document.addEventListener('click', (e) => {
+        if (
+          !el.globalSearchResults.contains(e.target) &&
+          e.target !== el.globalSearchInput &&
+          e.target !== el.clearSearchBtn
+        ) {
+          el.globalSearchResults.classList.add('hidden');
+        }
+      });
+
+      function renumberRows() {
+        const rows = el.materialsBody.querySelectorAll('tr');
+        rows.forEach((tr, idx) => {
+          const numSpan = tr.querySelector('.row-num');
+          if (numSpan) numSpan.textContent = idx + 1;
+        });
+      }
+
+      function renderMaterialRows(itemsArray) {
+        el.materialsBody.innerHTML = '';
+        const list = Array.isArray(itemsArray) && itemsArray.length > 0
+          ? itemsArray
+          : Array.from({ length: DEFAULT_ROW_COUNT }, () => ({}));
+
+        list.forEach((item) => {
+          el.materialsBody.appendChild(createMaterialRow(item));
+        });
+        renumberRows();
+        requestAnimationFrame(resizeAllTextareas);
+      }
+
+      // Collect entire form data into a JSON object
+      function collectFormData() {
+        const materials = [];
+        el.materialsBody.querySelectorAll('tr').forEach((tr) => {
+          materials.push({
+            itemCode: tr.querySelector('.item-code').value,
+            description: tr.querySelector('.item-desc').value,
+            quantity: tr.querySelector('.item-qty').value,
+            unit: tr.querySelector('.item-unit').value,
+            endUse: tr.querySelector('.item-end-use').value,
+            remarks: tr.querySelector('.item-remarks').value
+          });
+        });
+
+        return {
+          transferNo: normalizeKey(el.transferNo.value),
+          date: el.transferDate.value || getTodayISO(),
+          from: el.fromLocation.value,
+          to: el.toLocation.value,
+          gatePassNo: el.gatePassNo.value,
+          vehicleNo: el.vehicleNo.value,
+          driver: el.driverName.value,
+          orderJobNo: el.orderJobNo.value,
+          reason: el.reasonForTransfer.value,
+          materials: materials,
+          signatures: {
+            issued: {
+              name: el.issuedName.value,
+              signature: el.issuedSig.value,
+              date: el.issuedDate.value
+            },
+            approved: {
+              name: el.approvedName.value,
+              signature: el.approvedSig.value,
+              date: el.approvedDate.value
+            },
+            received: {
+              name: el.receivedName.value,
+              signature: el.receivedSig.value,
+              date: el.receivedDate.value
+            }
+          },
+          updatedAt: new Date().toISOString()
+        };
+      }
+
+      // Populate form fields from a saved record (or clear if null)
+      function populateForm(record, keepTransferNoValue = '') {
+        if (record) {
+          el.transferNo.value = record.transferNo || keepTransferNoValue;
+          el.transferDate.value = record.date || getTodayISO();
+          el.fromLocation.value = record.from || '';
+          el.toLocation.value = record.to || '';
+          el.gatePassNo.value = record.gatePassNo || '';
+          el.vehicleNo.value = record.vehicleNo || '';
+          el.driverName.value = record.driver || '';
+          el.orderJobNo.value = record.orderJobNo || '';
+          el.reasonForTransfer.value = record.reason || '';
+
+          renderMaterialRows(record.materials);
+
+          const sig = record.signatures || {};
+          el.issuedName.value = sig.issued?.name || '';
+          el.issuedSig.value = sig.issued?.signature || '';
+          el.issuedDate.value = sig.issued?.date || '';
+          el.approvedName.value = sig.approved?.name || '';
+          el.approvedSig.value = sig.approved?.signature || '';
+          el.approvedDate.value = sig.approved?.date || '';
+          el.receivedName.value = sig.received?.name || '';
+          el.receivedSig.value = sig.received?.signature || '';
+          el.receivedDate.value = sig.received?.date || '';
+        } else {
+          el.transferNo.value = keepTransferNoValue;
+          el.transferDate.value = getTodayISO();
+          el.fromLocation.value = '';
+          el.toLocation.value = '';
+          el.gatePassNo.value = '';
+          el.vehicleNo.value = '';
+          el.driverName.value = '';
+          el.orderJobNo.value = '';
+          el.reasonForTransfer.value = '';
+          renderMaterialRows([]);
+          el.issuedName.value = '';
+          el.issuedSig.value = '';
+          el.issuedDate.value = '';
+          el.approvedName.value = '';
+          el.approvedSig.value = '';
+          el.approvedDate.value = '';
+          el.receivedName.value = '';
+          el.receivedSig.value = '';
+          el.receivedDate.value = '';
+        }
+      }
+
+      // Auto-save current form under current Transfer No. (local + Firestore cloud)
+      function handleFieldEdit() {
+        const key = normalizeKey(el.transferNo.value);
+        if (!key) {
+          setStatus('Enter Transfer no. to auto-save', 'neutral');
+          return;
+        }
+        const data = collectFormData();
+        const records = { ...loadAllRecords() };
+        records[key] = data;
+        saveAllRecords(records);
+        currentTransferKey = key;
+        refreshSavedLists();
+        saveRecordToCloud(key, data);
+      }
+
+      // Switch Transfer No. — Load existing record OR reset to blank 8-row form
+      function switchToTransferNo(rawValue) {
+        const newKey = normalizeKey(rawValue);
+        if (!newKey) {
+          currentTransferKey = '';
+          populateForm(null, '');
+          setStatus('New Transfer No. — Ready', 'neutral');
+          return;
+        }
+
+        if (el.transferNo.value !== newKey) {
+          el.transferNo.value = newKey;
+        }
+
+        if (newKey === currentTransferKey) {
+          return;
+        }
+
+        const records = loadAllRecords();
+        currentTransferKey = newKey;
+
+        if (Object.prototype.hasOwnProperty.call(records, newKey)) {
+          populateForm(records[newKey], newKey);
+          setStatus(`Loaded ${newKey}`, 'loaded');
+        } else {
+          populateForm(null, newKey);
+          setStatus(`New record: ${newKey}`, 'new');
+        }
+      }
+
+      // Refresh both the <datalist> autocomplete and the "Saved MTFs" dropdown
+      function refreshSavedLists() {
+        const records = loadAllRecords();
+        const keys = Object.keys(records).sort((a, b) => {
+          const ta = records[a]?.updatedAt || '';
+          const tb = records[b]?.updatedAt || '';
+          return tb.localeCompare(ta);
+        });
+
+        el.savedCountBadge.textContent = keys.length;
+
+        el.savedTransferNosList.innerHTML = '';
+        keys.forEach((key) => {
+          const opt = document.createElement('option');
+          opt.value = key;
+          el.savedTransferNosList.appendChild(opt);
+        });
+
+        el.savedMtfsList.innerHTML = '';
+        if (keys.length === 0) {
+          el.savedMtfsList.innerHTML = `
+            <div class="px-3 py-5 text-center text-xs text-[#697772]">
+              No saved Transfer Forms yet.<br/>Enter a Transfer no. and fill in details to auto-save.
+            </div>
+          `;
+          return;
+        }
+
+        keys.forEach((key) => {
+          const rec = records[key];
+          const isCurrent = key === currentTransferKey;
+          const itemCount = Array.isArray(rec.materials)
+            ? rec.materials.filter((m) => (m.itemCode || m.description || m.quantity || m.remarks || '').trim() !== '').length
+            : 0;
+
+          const row = document.createElement('div');
+          row.className = `flex items-center justify-between px-3 py-2 hover:bg-[#f2f6f4] transition ${isCurrent ? 'bg-[#ebf2ef]' : ''}`;
+
+          const infoBtn = document.createElement('button');
+          infoBtn.type = 'button';
+          infoBtn.className = 'flex-1 text-left cursor-pointer pr-2';
+          infoBtn.innerHTML = `
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs font-bold text-[#1b3a32]">${escapeHtml(key)}</span>
+              ${isCurrent ? '<span class="text-[9.5px] px-1.5 py-0.5 rounded bg-[#1b3a32] text-white font-semibold">Open</span>' : ''}
+            </div>
+            <div class="text-[11px] text-[#586762] truncate mt-0.5">
+              ${escapeHtml(rec.date || '')}${rec.from ? ' · ' + escapeHtml(rec.from) : ''}${rec.to ? ' → ' + escapeHtml(rec.to) : ''}
+              ${itemCount ? ` (${itemCount} item${itemCount > 1 ? 's' : ''})` : ''}
+            </div>
+          `;
+          infoBtn.addEventListener('click', () => {
+            switchToTransferNo(key);
+            el.savedMtfsDropdown.classList.add('hidden');
+            el.savedMtfsBtn.setAttribute('aria-expanded', 'false');
+          });
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.title = `Delete ${key}`;
+          delBtn.className = 'p-1.5 rounded text-[#6c7a75] hover:text-red-700 hover:bg-red-50 transition cursor-pointer shrink-0';
+          delBtn.innerHTML = `
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+            </svg>
+          `;
+          delBtn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const ok = await showConfirmModal(
+              'Delete saved MTF?',
+              `Are you sure you want to permanently delete "${key}" for all users?`,
+              'Delete'
+            );
+            if (!ok) return;
+            const latest = { ...loadAllRecords() };
+            delete latest[key];
+            saveAllRecords(latest);
+            await deleteRecordFromCloud(key);
+            if (currentTransferKey === key) {
+              currentTransferKey = '';
+              populateForm(null, '');
+              setStatus(`Deleted ${key}`, 'neutral');
+            }
+            refreshSavedLists();
+          });
+
+          row.appendChild(infoBtn);
+          row.appendChild(delBtn);
+          el.savedMtfsList.appendChild(row);
+        });
+      }
+
+      // Event Listeners for Header / Meta / Signature Inputs
+      [
+        el.transferDate,
+        el.fromLocation,
+        el.toLocation,
+        el.gatePassNo,
+        el.vehicleNo,
+        el.driverName,
+        el.orderJobNo,
+        el.reasonForTransfer,
+        el.issuedName,
+        el.issuedSig,
+        el.issuedDate,
+        el.approvedName,
+        el.approvedSig,
+        el.approvedDate,
+        el.receivedName,
+        el.receivedSig,
+        el.receivedDate
+      ].forEach((input) => {
+        input.addEventListener('input', handleFieldEdit);
+        input.addEventListener('change', handleFieldEdit);
+      });
+
+      // Transfer No. Switching Listeners
+      el.transferNo.addEventListener('change', () => {
+        clearTimeout(switchDebounceTimer);
+        switchToTransferNo(el.transferNo.value);
+      });
+
+      el.transferNo.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          clearTimeout(switchDebounceTimer);
+          switchToTransferNo(el.transferNo.value);
+          el.transferNo.blur();
+        }
+      });
+
+      el.transferNo.addEventListener('input', () => {
+        clearTimeout(switchDebounceTimer);
+        const val = normalizeKey(el.transferNo.value);
+        const records = loadAllRecords();
+        if (val && Object.prototype.hasOwnProperty.call(records, val)) {
+          switchToTransferNo(val);
+          return;
+        }
+        switchDebounceTimer = setTimeout(() => {
+          switchToTransferNo(el.transferNo.value);
+        }, 450);
+      });
+
+      // Add Line button
+      el.addLineBtn.addEventListener('click', () => {
+        const newRow = createMaterialRow({});
+        el.materialsBody.appendChild(newRow);
+        renumberRows();
+        handleFieldEdit();
+        const firstInput = newRow.querySelector('.item-code');
+        if (firstInput) firstInput.focus();
+      });
+
+      // Saved MTFs Dropdown toggle
+      el.savedMtfsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isHidden = el.savedMtfsDropdown.classList.contains('hidden');
+        refreshSavedLists();
+        el.savedMtfsDropdown.classList.toggle('hidden', !isHidden);
+        el.savedMtfsBtn.setAttribute('aria-expanded', String(isHidden));
+      });
+
+      document.addEventListener('click', (e) => {
+        if (!el.savedMtfsDropdown.contains(e.target) && !el.savedMtfsBtn.contains(e.target)) {
+          el.savedMtfsDropdown.classList.add('hidden');
+          el.savedMtfsBtn.setAttribute('aria-expanded', 'false');
+        }
+      });
+
+      // Clear Form button
+      el.clearFormBtn.addEventListener('click', async () => {
+        const key = normalizeKey(el.transferNo.value);
+        const records = { ...loadAllRecords() };
+        if (key && Object.prototype.hasOwnProperty.call(records, key)) {
+          const confirmed = await showConfirmModal(
+            'Clear current form?',
+            `Do you also want to delete "${key}" from the shared cloud database for all users?`,
+            'Clear & Delete'
+          );
+          if (!confirmed) return;
+          delete records[key];
+          saveAllRecords(records);
+          await deleteRecordFromCloud(key);
+          currentTransferKey = '';
+          populateForm(null, '');
+          setStatus(`Cleared & removed ${key}`, 'neutral');
+          refreshSavedLists();
+        } else {
+          currentTransferKey = '';
+          populateForm(null, '');
+          setStatus('Form cleared — Ready', 'neutral');
+        }
+      });
+
+      // Print or Save PDF
+      el.printBtn.addEventListener('click', () => {
+        resizeAllTextareas();
+        window.print();
+      });
+
+      // Helper: Escape CSV field
+      function csvCell(val) {
+        const str = val === null || val === undefined ? '' : String(val);
+        if (/[",\r\n]/.test(str)) {
+          return '"' + str.replace(/"/g, '""') + '"';
+        }
+        return str;
+      }
+
+      // Helper: Trigger browser file download
+      function downloadFile(filename, content, mimeType) {
+        const blob = new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      // Export Excel / CSV
+      el.exportCsvBtn.addEventListener('click', () => {
+        const records = loadAllRecords();
+        const keys = Object.keys(records).sort();
+        if (keys.length === 0) {
+          setStatus('No saved MTFs to export', 'error');
+          return;
+        }
+
+        const headers = [
+          'Transfer No.',
+          'Date',
+          'Gate Pass No.',
+          'Status',
+          'Return Remarks',
+          'From',
+          'To',
+          'Vehicle No.',
+          'Driver',
+          'Order/Job No.',
+          'Reason for Transfer',
+          'Line No.',
+          'Item Code',
+          'Description',
+          'Quantity',
+          'Unit',
+          'End Use',
+          'Remarks',
+          'Issued By',
+          'Approved By',
+          'Received By'
+        ];
+
+        const rows = [headers.map(csvCell).join(',')];
+
+        keys.forEach((key) => {
+          const rec = records[key] || {};
+          const sig = rec.signatures || {};
+          const materials = Array.isArray(rec.materials)
+            ? rec.materials.filter(
+                (m) =>
+                  (m.itemCode || m.description || m.quantity || m.unit || m.endUse || m.remarks || '')
+                    .toString()
+                    .trim() !== ''
+              )
+            : [];
+
+          const baseFields = [
+            rec.transferNo || key,
+            rec.date || '',
+            rec.gatePassNo || '',
+            rec.status || 'Pending Signed Copy',
+            rec.returnRemarks || '',
+            rec.from || '',
+            rec.to || '',
+            rec.vehicleNo || '',
+            rec.driver || '',
+            rec.orderJobNo || '',
+            rec.reason || ''
+          ];
+
+          const sigFields = [
+            sig.issued?.name || '',
+            sig.approved?.name || '',
+            sig.received?.name || ''
+          ];
+
+          if (materials.length === 0) {
+            rows.push([...baseFields, '', '', '', '', '', '', '', ...sigFields].map(csvCell).join(','));
+          } else {
+            materials.forEach((item, idx) => {
+              rows.push(
+                [
+                  ...baseFields,
+                  idx + 1,
+                  item.itemCode || '',
+                  item.description || '',
+                  item.quantity || '',
+                  item.unit || '',
+                  item.endUse || '',
+                  item.remarks || '',
+                  ...sigFields
+                ]
+                  .map(csvCell)
+                  .join(',')
+              );
+            });
+          }
+        });
+
+        const csvContent = '\uFEFF' + rows.join('\r\n');
+        const filename = `MTF_Register_${getTodayISO()}.csv`;
+        downloadFile(filename, csvContent, 'text/csv;charset=utf-8;');
+        setStatus(`Exported ${keys.length} MTF(s) to CSV`, 'saved');
+      });
+
+      // Backup JSON
+      el.backupJsonBtn.addEventListener('click', () => {
+        const records = loadAllRecords();
+        const keys = Object.keys(records);
+        if (keys.length === 0) {
+          setStatus('No saved MTFs to back up', 'error');
+          return;
+        }
+        const jsonContent = JSON.stringify(records, null, 2);
+        const filename = `MTF_Backup_${getTodayISO()}.json`;
+        downloadFile(filename, jsonContent, 'application/json;charset=utf-8;');
+        setStatus(`Backed up ${keys.length} MTF(s)`, 'saved');
+      });
+
+      // Restore JSON (also uploads restored records to Firestore cloud!)
+      el.restoreJsonBtn.addEventListener('click', () => {
+        el.restoreJsonInput.value = '';
+        el.restoreJsonInput.click();
+      });
+
+      el.restoreJsonInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+          try {
+            const parsed = JSON.parse(event.target.result);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              setStatus('Invalid JSON backup format', 'error');
+              return;
+            }
+            const existing = { ...loadAllRecords() };
+            let restoredCount = 0;
+            const entries = Object.keys(parsed);
+            for (const rawKey of entries) {
+              const normKey = normalizeKey(rawKey);
+              const rec = parsed[rawKey];
+              if (normKey && rec && typeof rec === 'object') {
+                const payload = { ...rec, transferNo: normKey };
+                existing[normKey] = payload;
+                restoredCount += 1;
+                try {
+                  await setDoc(doc(db, COLLECTION_NAME, encodeURIComponent(normKey)), payload);
+                } catch (cloudErr) {
+                  console.error('Cloud restore error for', normKey, cloudErr);
+                }
+              }
+            }
+            saveAllRecords(existing);
+            refreshSavedLists();
+            if (currentTransferKey && Object.prototype.hasOwnProperty.call(existing, currentTransferKey)) {
+              populateForm(existing[currentTransferKey], currentTransferKey);
+            }
+            setStatus(`Restored & synced ${restoredCount} MTF(s) ✓`, 'saved');
+          } catch (err) {
+            console.error('Failed to restore JSON:', err);
+            setStatus('Error reading JSON file', 'error');
+          }
+        };
+        reader.readAsText(file);
+      });
+
+      window.addEventListener('beforeprint', resizeAllTextareas);
+
+      // Simple deterministic hash for Password Lock
+      function simpleHash(str) {
+        let hash = 5381;
+        for (let i = 0; i < str.length; i++) {
+          hash = ((hash << 5) + hash) + str.charCodeAt(i);
+          hash = hash & hash;
+        }
+        return 'h_' + (hash >>> 0).toString(16);
+      }
+
+      function getSavedPasswordHash() {
+        try {
+          return localStorage.getItem(PASSWORD_KEY) || '';
+        } catch (e) {
+          return '';
+        }
+      }
+
+      function showLockScreen() {
+        el.unlockPasswordInput.value = '';
+        el.unlockError.classList.add('hidden');
+        el.lockScreen.classList.remove('hidden');
+        setTimeout(() => el.unlockPasswordInput.focus(), 80);
+      }
+
+      function hideLockScreen() {
+        el.lockScreen.classList.add('hidden');
+      }
+
+      function checkPasswordLock() {
+        const savedHash = getSavedPasswordHash();
+        if (savedHash) {
+          showLockScreen();
+        } else {
+          hideLockScreen();
+        }
+      }
+
+      el.unlockForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const entered = el.unlockPasswordInput.value || '';
+        const savedHash = getSavedPasswordHash();
+        if (!savedHash || simpleHash(entered) === savedHash) {
+          el.unlockError.classList.add('hidden');
+          hideLockScreen();
+        } else {
+          el.unlockError.classList.remove('hidden');
+          el.unlockPasswordInput.select();
+        }
+      });
+
+      el.passwordSettingsBtn.addEventListener('click', () => {
+        el.newPwdInput.value = '';
+        el.confirmPwdInput.value = '';
+        el.pwdModalError.classList.add('hidden');
+        el.passwordModal.classList.remove('hidden');
+        setTimeout(() => el.newPwdInput.focus(), 60);
+      });
+
+      el.closePwdModalBtn.addEventListener('click', () => {
+        el.passwordModal.classList.add('hidden');
+      });
+
+      el.passwordModal.addEventListener('click', (e) => {
+        if (e.target === el.passwordModal) el.passwordModal.classList.add('hidden');
+      });
+
+      el.savePwdBtn.addEventListener('click', () => {
+        const p1 = el.newPwdInput.value || '';
+        const p2 = el.confirmPwdInput.value || '';
+        if (!p1) {
+          el.pwdModalError.textContent = 'Please enter a password (or click Remove Lock).';
+          el.pwdModalError.classList.remove('hidden');
+          return;
+        }
+        if (p1 !== p2) {
+          el.pwdModalError.textContent = 'Passwords do not match.';
+          el.pwdModalError.classList.remove('hidden');
+          return;
+        }
+        localStorage.setItem(PASSWORD_KEY, simpleHash(p1));
+        el.passwordModal.classList.add('hidden');
+        setStatus('Password lock enabled ✓', 'saved');
+      });
+
+      el.disablePwdBtn.addEventListener('click', () => {
+        localStorage.removeItem(PASSWORD_KEY);
+        el.passwordModal.classList.add('hidden');
+        setStatus('Password lock removed', 'neutral');
+      });
+
+      el.lockNowBtn.addEventListener('click', () => {
+        const savedHash = getSavedPasswordHash();
+        if (!savedHash) {
+          el.pwdModalError.textContent = 'Please set and save a password first.';
+          el.pwdModalError.classList.remove('hidden');
+          return;
+        }
+        el.passwordModal.classList.add('hidden');
+        showLockScreen();
+      });
+
+      // Initialize App
+      function init() {
+        el.transferDate.value = getTodayISO();
+        renderMaterialRows([]);
+        refreshSavedLists();
+        setStatus('Connecting to live cloud...', 'neutral');
+        checkPasswordLock();
+        startRealtimeSync();
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
